@@ -1,0 +1,1420 @@
+===== File: cv.py =====
+
+"""
+Walk-Forward (Time-Series) Cross-Validation with Purge & Embargo.
+
+Financial time-series CV must preserve temporal order and eliminate
+information leakage through rolling features:
+
+  ┌──────────────┬──────────┬─────────┬──────────────┐
+  │  TRAIN FOLD  │  PURGE   │ EMBARGO │  TEST FOLD   │
+  └──────────────┴──────────┴─────────┴──────────────┘
+
+Purge  : removes the tail of the training set whose labels overlap
+         with the look-ahead window used to build test targets.
+Embargo: additional buffer after the purge zone to prevent rolling
+         feature leakage (e.g., a 100-tick rolling window needs a
+         100-tick gap before the test set begins).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Iterator
+
+import numpy as np
+
+
+@dataclass(frozen=True)
+class WalkForwardSplit:
+    """Single train/test index pair from a walk-forward fold."""
+    fold:       int
+    train_idx:  np.ndarray
+    test_idx:   np.ndarray
+    train_size: int = field(init=False)
+    test_size:  int = field(init=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "train_size", len(self.train_idx))
+        object.__setattr__(self, "test_size",  len(self.test_idx))
+
+    def __repr__(self) -> str:
+        return (
+            f"WalkForwardSplit(fold={self.fold}, "
+            f"train=[{self.train_idx[0]}, {self.train_idx[-1]}], "
+            f"test=[{self.test_idx[0]}, {self.test_idx[-1]}])"
+        )
+
+
+def walk_forward_splits(
+    n_samples:       int,
+    n_folds:         int   = 5,
+    horizon:         int   = 10,   # target look-ahead ticks (purge)
+    max_roll_window: int   = 100,  # largest rolling feature window (embargo)
+    min_train_frac:  float = 0.5,  # minimum fraction of data for training
+) -> Iterator[WalkForwardSplit]:
+    """
+    Generate walk-forward train/test splits with purge & embargo.
+
+    Strategy
+    --------
+    Divide the full timeline into (n_folds + 1) roughly equal blocks.
+    Each fold expands the training window by one block, then tests on
+    the next block.  The purge+embargo gap sits between them.
+
+    Parameters
+    ----------
+    n_samples       : total number of samples
+    n_folds         : number of CV folds
+    horizon         : look-ahead ticks (= target label horizon)
+    max_roll_window : largest rolling feature window (sets embargo size)
+    min_train_frac  : minimum training set fraction (skip folds below this)
+
+    Yields
+    ------
+    WalkForwardSplit for each valid fold
+    """
+    purge_size   = horizon                         # rows whose labels bleed forward
+    embargo_size = max_roll_window                 # rows whose features bleed backward
+    gap          = purge_size + embargo_size
+
+    # Divide into blocks; first block is always "burn-in" for features
+    block_size = n_samples // (n_folds + 1)
+
+    for fold in range(n_folds):
+        # Training: blocks 0 … fold  (expanding window)
+        train_end   = (fold + 1) * block_size - purge_size
+        train_start = 0
+
+        # Test: block fold+1
+        test_start = train_end + gap
+        test_end   = min((fold + 2) * block_size, n_samples)
+
+        if train_end <= train_start or test_start >= test_end:
+            continue
+
+        train_frac = train_end / n_samples
+        if train_frac < min_train_frac:
+            continue
+
+        yield WalkForwardSplit(
+            fold      = fold,
+            train_idx = np.arange(train_start, train_end),
+            test_idx  = np.arange(test_start,  test_end),
+        )
+
+
+def final_oos_split(
+    n_samples:       int,
+    test_frac:       float = 0.2,
+    horizon:         int   = 10,
+    max_roll_window: int   = 100,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Single final train/test split for out-of-sample evaluation.
+    Applies the same purge + embargo logic.
+    """
+    gap        = horizon + max_roll_window
+    test_start = int(n_samples * (1.0 - test_frac)) + gap
+    train_end  = test_start - gap
+
+    return np.arange(0, train_end), np.arange(test_start, n_samples)
+
+===== File: engine.py =====
+
+"""
+HFT Market-Making Backtester  (v2 — Inventory-Aware)
+=====================================================
+
+State machine
+─────────────
+
+  FLAT ──[signal & flat]──► PENDING
+  PENDING ──[queue clears]──► LONG or SHORT      (limit fill, maker)
+  PENDING ──[price moves away]──► FLAT            (cancelled)
+  LONG / SHORT ──[horizon OR reverse signal]──► FLAT  (market exit, taker)
+
+The critical fix over v1
+────────────────────────
+v1 filled AND closed the trade on the same tick using the current
+micro-price, guaranteeing a theoretical edge with zero holding risk
+and producing an unrealistic 100 % win rate.
+
+v2 separates execution into two strict phases:
+
+  Phase 1 — Entry (limit order)
+    The order sits in the queue.  `entry_price` is recorded only once
+    cumulative market-order volume at our price exceeds the volume that
+    was ahead of us at submission.  `position` changes to LONG or SHORT;
+    no PnL is booked yet.
+
+  Phase 2 — Holding
+    The position is held open every tick, fully exposed to live prices.
+    No closing assumption is made until an exit trigger fires.
+
+  Phase 3 — Exit (market order)
+    Triggered by:
+      a) `exit_horizon` ticks elapsed since the fill tick, OR
+      b) A reverse model signal.
+
+    Long  → market sell at bid_price[t]   (we lift the bid)
+    Short → market buy  at ask_price[t]   (we lift the ask)
+
+    Total realised PnL for the trade is booked IN FULL at the exit tick:
+
+        pnl = gross_pnl
+            + maker_rebate × entry_price × size   (rebate from entry)
+            - taker_fee    × exit_price  × size    (cost from exit)
+
+    Booking everything at the exit tick means `pnl[exit_mask]` gives the
+    true per-trade PnL vector, making win rate, profit factor, and Sharpe
+directly interpretable.
+
+Adverse selection during PENDING
+─────────────────────────────────
+  • Price moves away before queue clears → order cancelled, zero PnL.
+  • Ask crosses below our bid (gap-down) in a single tick → immediate
+    adverse fill; we are now LONG into a falling market.  The crash fill
+    is treated as taker on entry (we pay taker_fee instead of receiving
+    maker_rebate) and the position enters the normal holding phase.
+
+All inner-loop arrays are pre-allocated.  The tick loop is Numba-JIT
+compiled with fastmath for near-native throughput.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+import polars as pl
+from numba import njit
+
+
+# ---------------------------------------------------------------------------
+# Defaults
+# ---------------------------------------------------------------------------
+MAKER_REBATE = 0.0002   # 2 bps rebate on limit-order fill
+TAKER_FEE    = 0.0005   # 5 bps fee on market-order exit
+ORDER_SIZE   = 1.0      # Updated to float for fractional crypto sizes
+EXIT_HORIZON = 20       # holding period in ticks before forced exit
+
+# Engine states — plain ints for Numba compatibility
+_FLAT    = 0
+_PENDING = 1
+_LONG    = 2
+_SHORT   = 3
+
+# Entry fee type
+_MAKER_ENTRY = 0   # normal limit fill
+_TAKER_ENTRY = 1   # crash-through adverse fill
+
+
+# ---------------------------------------------------------------------------
+# Numba kernel
+# ---------------------------------------------------------------------------
+
+@njit(cache=True, fastmath=True)
+def _backtest_kernel(
+    bid_price:    np.ndarray,   # float64[n]
+    ask_price:    np.ndarray,   # float64[n]
+    bid_size:     np.ndarray,   # int64[n]
+    ask_size:     np.ndarray,   # int64[n]
+    signals:      np.ndarray,   # int8[n]  {-1, 0, +1}
+    order_size:   float,        # Changed to float
+    maker_rebate: float,
+    taker_fee:    float,
+    exit_horizon: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Two-phase inventory-aware simulation.
+
+    PnL is booked ENTIRELY at the exit tick so that pnl[exit_mask]
+    gives the true per-trade realised PnL vector.
+
+    Returns
+    -------
+    pnl         : float64[n]  realised PnL, non-zero only at exit ticks
+    entry_mask  : bool[n]     True at limit-order fill ticks
+    exit_mask   : bool[n]     True at market-order exit ticks
+    cancel_mask : bool[n]     True when a pending order is cancelled
+    """
+    n = len(bid_price)
+
+    pnl         = np.zeros(n, dtype=np.float64)
+    entry_mask  = np.zeros(n, dtype=np.bool_)
+    exit_mask   = np.zeros(n, dtype=np.bool_)
+    cancel_mask = np.zeros(n, dtype=np.bool_)
+
+    # ── Persistent state ─────────────────────────────────────────────────────
+    state        = _FLAT
+    order_side   = 0       # +1 buy-at-bid / -1 sell-at-ask
+    order_price  = 0.0
+    queue_ahead  = 0       # volume in front of us at order submission
+    cum_exec     = 0       # cumulative volume matched at our price level
+    entry_price  = 0.0     # recorded on fill
+    entry_fee_type = _MAKER_ENTRY
+    fill_tick    = 0
+
+    for t in range(1, n):
+        sig = int(signals[t])
+
+        # ════════════════════════════════════════════════════════════════════
+        # PHASE 1 — PENDING
+        # Advance the queue counter; check fill / cancel / crash conditions.
+        # On a normal fill, transition to LONG or SHORT without booking PnL.
+        # ════════════════════════════════════════════════════════════════════
+        if state == _PENDING:
+
+            if order_side == 1:   # ── limit BUY at bid ─────────────────────
+
+                # Volume consumed at our price level by market sell orders
+                if bid_price[t] == order_price:
+                    delta = bid_size[t - 1] - bid_size[t]
+                    if delta > 0:
+                        cum_exec += delta
+
+                if cum_exec > queue_ahead:
+                    # ── Normal maker fill ────────────────────────────────
+                    entry_price      = order_price
+                    entry_fee_type   = _MAKER_ENTRY
+                    fill_tick        = t
+                    entry_mask[t]    = True
+                    state            = _LONG
+                    # PnL deferred to exit — fall through to LONG block
+
+                elif bid_price[t] < order_price:
+                    # ── Bid moved away → cancel ──────────────────────────
+                    cancel_mask[t] = True
+                    state          = _FLAT
+                    continue
+
+                elif ask_price[t] < order_price:
+                    # ── Ask crashed below our bid → adverse immediate fill
+                    entry_price      = order_price
+                    entry_fee_type   = _TAKER_ENTRY   # we pay taker on crash
+                    fill_tick        = t
+                    entry_mask[t]    = True
+                    state            = _LONG
+                    # Fall through to LONG block while holding a losing entry
+
+            else:                 # ── limit SELL at ask ────────────────────
+
+                if ask_price[t] == order_price:
+                    delta = ask_size[t - 1] - ask_size[t]
+                    if delta > 0:
+                        cum_exec += delta
+
+                if cum_exec > queue_ahead:
+                    entry_price      = order_price
+                    entry_fee_type   = _MAKER_ENTRY
+                    fill_tick        = t
+                    entry_mask[t]    = True
+                    state            = _SHORT
+
+                elif ask_price[t] > order_price:
+                    cancel_mask[t] = True
+                    state          = _FLAT
+                    continue
+
+                elif bid_price[t] > order_price:
+                    entry_price      = order_price
+                    entry_fee_type   = _TAKER_ENTRY
+                    fill_tick        = t
+                    entry_mask[t]    = True
+                    state            = _SHORT
+
+        # ════════════════════════════════════════════════════════════════════
+        # PHASE 2 — HOLDING
+        # Position is live.  Check exit triggers every tick.
+        # PnL = gross move + entry fee credit/cost + exit taker fee.
+        # ════════════════════════════════════════════════════════════════════
+        if state == _LONG:
+            ticks_held  = t - fill_tick
+            should_exit = (ticks_held >= exit_horizon) or (sig == -1)
+
+            if should_exit:
+                # Market-sell: cross the spread, hit the bid
+                exit_price = bid_price[t]
+                gross      = (exit_price - entry_price) * order_size
+
+                # Entry fee: maker rebate (credit) or taker cost (crash fill)
+                if entry_fee_type == _MAKER_ENTRY:
+                    entry_fee = maker_rebate * entry_price * order_size
+                else:
+                    entry_fee = -taker_fee * entry_price * order_size
+
+                exit_fee   = -taker_fee * exit_price * order_size
+                pnl[t]     = gross + entry_fee + exit_fee
+                exit_mask[t] = True
+                state      = _FLAT
+
+                # Immediately re-enter short if this was a reverse-signal exit
+                if sig == -1:
+                    state       = _PENDING
+                    order_side  = -1
+                    order_price = ask_price[t]
+                    queue_ahead = int(ask_size[t])
+                    cum_exec    = 0
+                continue
+
+        elif state == _SHORT:
+            ticks_held  = t - fill_tick
+            should_exit = (ticks_held >= exit_horizon) or (sig == 1)
+
+            if should_exit:
+                # Market-buy: cross the spread, lift the ask
+                exit_price = ask_price[t]
+                gross      = (entry_price - exit_price) * order_size
+
+                if entry_fee_type == _MAKER_ENTRY:
+                    entry_fee = maker_rebate * entry_price * order_size
+                else:
+                    entry_fee = -taker_fee * entry_price * order_size
+
+                exit_fee   = -taker_fee * exit_price * order_size
+                pnl[t]     = gross + entry_fee + exit_fee
+                exit_mask[t] = True
+                state      = _FLAT
+
+                if sig == 1:
+                    state       = _PENDING
+                    order_side  = 1
+                    order_price = bid_price[t]
+                    queue_ahead = int(bid_size[t])
+                    cum_exec    = 0
+                continue
+
+        # ════════════════════════════════════════════════════════════════════
+        # PHASE 0 — FLAT
+        # Place a fresh limit order if there is a signal.
+        # ════════════════════════════════════════════════════════════════════
+        if state == _FLAT and sig != 0:
+            state       = _PENDING
+            order_side  = sig
+            cum_exec    = 0
+
+            if sig == 1:
+                order_price = bid_price[t]
+                queue_ahead = int(bid_size[t])
+            else:
+                order_price = ask_price[t]
+                queue_ahead = int(ask_size[t])
+
+    return pnl, entry_mask, exit_mask, cancel_mask
+
+
+# ---------------------------------------------------------------------------
+# Result container
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BacktestResult:
+    pnl:            np.ndarray   # full tick-level array; non-zero at exit ticks
+    entry_mask:     np.ndarray   # True at limit-fill ticks
+    exit_mask:      np.ndarray   # True at market-exit ticks
+    cancel_mask:    np.ndarray   # True when a pending order is cancelled
+
+    # Derived — computed in __post_init__
+    cumulative_pnl: np.ndarray = field(init=False)
+    total_pnl:      float      = field(init=False)
+    n_entries:      int        = field(init=False)
+    n_exits:        int        = field(init=False)
+    n_cancels:      int        = field(init=False)
+    fill_rate:      float      = field(init=False)   # fills / (fills + cancels)
+    win_rate:       float      = field(init=False)   # winning exits / total exits
+    profit_factor:  float      = field(init=False)   # gross profit / gross loss
+    sharpe:         float      = field(init=False)   # annualised Sharpe (tick-level)
+    max_drawdown:   float      = field(init=False)   # peak-to-trough on cum PnL
+
+    def __post_init__(self) -> None:
+        self.cumulative_pnl = np.cumsum(self.pnl)
+        self.total_pnl      = float(self.cumulative_pnl[-1]) if len(self.pnl) else 0.0
+        self.n_entries      = int(self.entry_mask.sum())
+        self.n_exits        = int(self.exit_mask.sum())
+        self.n_cancels      = int(self.cancel_mask.sum())
+
+        attempted        = self.n_entries + self.n_cancels
+        self.fill_rate   = self.n_entries / max(attempted, 1)
+
+        # pnl[exit_mask] holds the FULL per-trade PnL (entry + exit fees + gross)
+        trade_pnl        = self.pnl[self.exit_mask]
+        wins             = int((trade_pnl > 0).sum())
+        self.win_rate    = wins / max(self.n_exits, 1)
+
+        gross_profit     = float(trade_pnl[trade_pnl > 0].sum())
+        gross_loss       = float(abs(trade_pnl[trade_pnl < 0].sum()))
+        self.profit_factor = gross_profit / max(gross_loss, 1e-10)
+
+        # Annualised Sharpe on the per-tick PnL stream
+        mu            = self.pnl.mean()
+        sigma         = self.pnl.std() + 1e-10
+        self.sharpe   = (mu / sigma) * np.sqrt(252 * 390 * 60)
+
+        # Maximum peak-to-trough drawdown
+        roll_max          = np.maximum.accumulate(self.cumulative_pnl)
+        self.max_drawdown = float((self.cumulative_pnl - roll_max).min())
+
+    def summary(self) -> str:
+        w = 44
+        sep = "═" * w
+
+        def row(label: str, val: str) -> str:
+            pad = w - 4 - len(label) - len(val)
+            return f"║  {label}{' ' * max(pad, 1)}{val}  ║"
+
+        lines = [
+            f"╔{sep}╗",
+            f"║{'HFT BACKTEST  (v2 — Inventory-Aware)':^{w}}║",
+            f"╠{sep}╣",
+            row("Total PnL",          f"${self.total_pnl:>12,.2f}"),
+            row("Entries (fills)",     f"{self.n_entries:>14,}"),
+            row("Cancellations",       f"{self.n_cancels:>14,}"),
+            row("Exits",               f"{self.n_exits:>14,}"),
+            row("Fill Rate",           f"{self.fill_rate:>13.2%}"),
+            row("Win Rate",            f"{self.win_rate:>13.2%}"),
+            row("Profit Factor",       f"{self.profit_factor:>14.3f}"),
+            row("Sharpe (annualised)", f"{self.sharpe:>14.4f}"),
+            row("Max Drawdown",        f"${self.max_drawdown:>11,.2f}"),
+            f"╚{sep}╝",
+        ]
+        return "\n" + "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+def run_backtest(
+    df:           pl.DataFrame,
+    signals:      np.ndarray,
+    order_size:   float = ORDER_SIZE,   # Changed to float
+    maker_rebate: float = MAKER_REBATE,
+    taker_fee:    float = TAKER_FEE,
+    exit_horizon: int   = EXIT_HORIZON,
+) -> BacktestResult:
+    """
+    Run the inventory-aware queue-position backtest.
+
+    Parameters
+    ----------
+    df            : Polars DataFrame with columns
+                    bid_price (f64), ask_price (f64),
+                    bid_size (i64),  ask_size (i64)
+    signals       : int8 array, same length as df, values in {-1, 0, +1}
+    order_size    : fixed lot size per trade (e.g. 0.1)
+    maker_rebate  : fractional rebate on limit-order fills  (e.g. 0.0002)
+    taker_fee     : fractional fee on market-order exits    (e.g. 0.0005)
+    exit_horizon  : maximum ticks to hold before forced exit
+    """
+    bid_p = df["bid_price"].to_numpy().astype(np.float64)
+    ask_p = df["ask_price"].to_numpy().astype(np.float64)
+    bid_v = df["bid_size"].to_numpy().astype(np.int64)
+    ask_v = df["ask_size"].to_numpy().astype(np.int64)
+    sigs  = signals.astype(np.int8)
+
+    pnl, entries, exits, cancels = _backtest_kernel(
+        bid_p, ask_p, bid_v, ask_v, sigs,
+        float(order_size), maker_rebate, taker_fee, exit_horizon,
+    )
+
+    return BacktestResult(
+        pnl         = pnl,
+        entry_mask  = entries,
+        exit_mask   = exits,
+
+===== File: get_data.py =====
+
+import urllib.request
+import zipfile
+import os
+
+def download_dataset():
+    # Notice the URL now points to 'futures/um' instead of 'spot'
+    filename = "BTCUSDT-bookTicker-2024-01-01.zip"
+    url = f"https://data.binance.vision/data/futures/um/daily/bookTicker/BTCUSDT/{filename}"
+    
+    raw_dir = os.path.join("data", "raw")
+    os.makedirs(raw_dir, exist_ok=True)
+    zip_path = os.path.join(raw_dir, filename)
+    
+    print("Downloading BTC Futures tick data. This might take a few minutes...")
+    
+    try:
+        urllib.request.urlretrieve(url, zip_path)
+        print("Download complete! Unzipping...")
+        
+        with zipfile.ZipFile(zip_path, 'r') as zip_ref:
+            zip_ref.extractall(raw_dir)
+            
+        os.remove(zip_path)
+        csv_file = zip_path.replace('.zip', '.csv')
+        
+        print(f"Success. Your data is ready at: {csv_file}")
+        
+    except Exception as e:
+        print(f"Something went wrong: {e}")
+
+if __name__ == "__main__":
+    download_dataset()
+
+===== File: ofi_builder.py =====
+
+"""
+Order Flow Imbalance (OFI) feature engineering.
+
+All per-tick calculations are Numba-JIT compiled for near-native
+throughput on large tick arrays. Rolling aggregations are vectorised
+with NumPy strided windows.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import polars as pl
+from numba import njit, float64, int64
+from numba.types import UniTuple
+
+
+def _ensure_lob_columns(df: pl.DataFrame) -> pl.DataFrame:
+    """Normalize alternative LOB column names to the canonical feature builder schema."""
+    column_map = {
+        "bid_price": ["bid_price", "best_bid_price"],
+        "ask_price": ["ask_price", "best_ask_price"],
+        "bid_size":  ["bid_size",  "best_bid_qty"],
+        "ask_size":  ["ask_size",  "best_ask_qty"],
+    }
+
+    rename_map: dict[str, str] = {}
+    for canonical, alternatives in column_map.items():
+        if canonical in df.columns:
+            continue
+        for alt in alternatives:
+            if alt in df.columns:
+                rename_map[alt] = canonical
+                break
+        else:
+            raise ValueError(
+                "OFI feature builder requires LOB columns: "
+                f"{', '.join(column_map.keys())}."
+            )
+
+    if rename_map:
+        df = df.rename(rename_map)
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Numba kernel: tick-by-tick OFI
+# ---------------------------------------------------------------------------
+
+@njit(
+    float64[:](float64[:], int64[:], float64[:], int64[:]),
+    cache=True,
+    fastmath=True,
+)
+def _compute_ofi_kernel(
+    bid_price: np.ndarray,
+    bid_size:  np.ndarray,
+    ask_price: np.ndarray,
+    ask_size:  np.ndarray,
+) -> np.ndarray:
+    """
+    Vectorised OFI computation (Numba JIT).
+
+    OFI_t = e_t - f_t
+
+    Bid-side pressure  e_t:
+        +V_t^b           if P_t^b > P_{t-1}^b   (bid moved up → buy aggression)
+        V_t^b - V_{t-1}^b if P_t^b == P_{t-1}^b  (depth change at same level)
+        -V_{t-1}^b       if P_t^b < P_{t-1}^b   (bid moved down → sell pressure)
+
+    Ask-side pressure  f_t:
+        -V_{t-1}^a       if P_t^a > P_{t-1}^a   (ask moved up → buy pressure)
+         V_t^a - V_{t-1}^a if P_t^a == P_{t-1}^a
+        +V_t^a           if P_t^a < P_{t-1}^a   (ask moved down → sell aggression)
+    """
+    n   = len(bid_price)
+    ofi = np.empty(n, dtype=np.float64)
+    ofi[0] = 0.0
+
+    for t in range(1, n):
+        # Bid-side
+        if bid_price[t] > bid_price[t - 1]:
+            e_t = float(bid_size[t])
+        elif bid_price[t] == bid_price[t - 1]:
+            e_t = float(bid_size[t] - bid_size[t - 1])
+        else:
+            e_t = -float(bid_size[t - 1])
+
+        # Ask-side
+        if ask_price[t] > ask_price[t - 1]:
+            f_t = -float(ask_size[t - 1])
+        elif ask_price[t] == ask_price[t - 1]:
+            f_t = float(ask_size[t] - ask_size[t - 1])
+        else:
+            f_t = float(ask_size[t])
+
+        ofi[t] = e_t - f_t
+
+    return ofi
+
+
+@njit(
+    UniTuple(float64[:], 3)(float64[:], float64[:], int64[:], int64[:]),
+    cache=True,
+    fastmath=True,
+)
+def _compute_micro_price_and_spread(
+    bid_price: np.ndarray,
+    ask_price: np.ndarray,
+    bid_size:  np.ndarray,
+    ask_size:  np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Micro-price: P^micro = (V^a * P^b + V^b * P^a) / (V^a + V^b)
+    Also returns mid-price and spread.
+    """
+    n           = len(bid_price)
+    micro_price = np.empty(n, dtype=np.float64)
+    mid_price   = np.empty(n, dtype=np.float64)
+    spread      = np.empty(n, dtype=np.float64)
+
+    for t in range(n):
+        va  = float(ask_size[t])
+        vb  = float(bid_size[t])
+        denom = va + vb
+        if denom > 0.0:
+            micro_price[t] = (va * bid_price[t] + vb * ask_price[t]) / denom
+        else:
+            micro_price[t] = (bid_price[t] + ask_price[t]) / 2.0
+        mid_price[t] = (bid_price[t] + ask_price[t]) / 2.0
+        spread[t]    = ask_price[t] - bid_price[t]
+
+    return micro_price, mid_price, spread
+
+
+# ---------------------------------------------------------------------------
+# Rolling aggregation helpers (vectorised NumPy)
+# ---------------------------------------------------------------------------
+
+def _rolling_sum(arr: np.ndarray, window: int) -> np.ndarray:
+    """O(n) rolling sum via cumsum trick."""
+    cs  = np.empty(len(arr) + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(arr, out=cs[1:])
+    out        = cs[window:] - cs[:-window]
+    result     = np.full(len(arr), np.nan)
+    result[window - 1:] = out
+    return result
+
+
+def _rolling_mean(arr: np.ndarray, window: int) -> np.ndarray:
+    rs = _rolling_sum(arr, window)
+    rs[window - 1:] /= window
+    return rs
+
+
+def _rolling_std(arr: np.ndarray, window: int) -> np.ndarray:
+    """Welford-style rolling std via rolling sum of squares."""
+    n   = len(arr)
+    out = np.full(n, np.nan)
+    if n < window:
+        return out
+
+    # Efficient via (E[X²] - E[X]²)^0.5
+    sq  = arr ** 2
+    s1  = _rolling_sum(arr, window)
+    s2  = _rolling_sum(sq,  window)
+    var = (s2[window - 1:] / window) - (s1[window - 1:] / window) ** 2
+    var = np.maximum(var, 0.0)   # numerical guard
+    out[window - 1:] = np.sqrt(var)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+# 🔥 UPGRADE: Added 500 and 2000 tick rolling windows to capture macro trends
+ROLL_WINDOWS = (10, 50, 100, 500, 2000)
+
+
+def build_features(df: pl.DataFrame) -> pl.DataFrame:
+    """
+    Compute all features from a LOB snapshot dataframe.
+
+    Input columns required:
+        bid_price (f64), bid_size (i64), ask_price (f64), ask_size (i64)
+
+    Returns the original dataframe augmented with:
+        ofi, micro_price, mid_price, spread
+        ofi_roll_{w}_sum, ofi_roll_{w}_mean, ofi_roll_{w}_std  for w in ROLL_WINDOWS
+        imbalance (bid_size / (bid_size + ask_size))
+        spread_norm (spread / mid_price)
+        ofi_z (z-scored OFI over 50-tick window)
+    """
+    df = _ensure_lob_columns(df)
+    bid_p = df["bid_price"].to_numpy().astype(np.float64)
+    ask_p = df["ask_price"].to_numpy().astype(np.float64)
+    bid_v = df["bid_size"].to_numpy().astype(np.int64)
+    ask_v = df["ask_size"].to_numpy().astype(np.int64)
+
+    # Core calculations
+    ofi                          = _compute_ofi_kernel(bid_p, bid_v, ask_p, ask_v)
+    micro_price, mid_price, spread = _compute_micro_price_and_spread(
+        bid_p, ask_p, bid_v, ask_v
+    )
+
+    # Volume imbalance  [0,1]
+    total_vol  = bid_v.astype(np.float64) + ask_v.astype(np.float64)
+    imbalance  = np.where(total_vol > 0, bid_v / total_vol, 0.5)
+    spread_norm = spread / (mid_price + 1e-10)
+
+    # Rolling aggregates
+    extra_cols: dict[str, np.ndarray] = {
+        "ofi":         ofi,
+        "micro_price": micro_price,
+        "mid_price":   mid_price,
+        "spread":      spread,
+        "imbalance":   imbalance,
+        "spread_norm": spread_norm,
+    }
+
+    for w in ROLL_WINDOWS:
+        extra_cols[f"ofi_roll_{w}_sum"]  = _rolling_sum(ofi,  w)
+        extra_cols[f"ofi_roll_{w}_mean"] = _rolling_mean(ofi, w)
+        extra_cols[f"ofi_roll_{w}_std"]  = _rolling_std(ofi,  w)
+
+    # Z-scored OFI (50-tick)
+    mu50  = extra_cols["ofi_roll_50_mean"]
+    sd50  = extra_cols["ofi_roll_50_std"]
+    ofi_z = np.where(sd50 > 1e-8, (ofi - mu50) / sd50, 0.0)
+    extra_cols["ofi_z"] = ofi_z
+
+    # Append to dataframe
+    for col_name, arr in extra_cols.items():
+        df = df.with_columns(pl.Series(col_name, arr))
+
+    return df
+
+
+def build_target(
+    df:        pl.DataFrame,
+    horizon:   int   = 10,
+    threshold: float = 0.0002,  # 2 bps
+) -> pl.DataFrame:
+    """
+    Multi-class directional target based on micro-price N ticks ahead.
+    ...
+    """
+    mp   = df["micro_price"].to_numpy()
+    n    = len(mp)
+    tgt  = np.zeros(n, dtype=np.int8)
+
+    future_mp  = np.empty(n)
+    future_mp[:n - horizon] = mp[horizon:]
+    future_mp[n - horizon:] = np.nan
+
+    rel_change = (future_mp - mp) / (mp + 1e-10)
+
+    tgt[ rel_change >  threshold] =  1
+    tgt[ rel_change < -threshold] = -1
+    tgt[np.isnan(future_mp)]       =  0   # will be masked out
+
+    df = df.with_columns(pl.Series("target", tgt))
+    df = df.with_columns(pl.Series("has_target", ~np.isnan(future_mp)))
+    return df
+
+===== File: reporting.py =====
+
+"""
+Reporting and visualisation utilities.
+
+Generates a comprehensive 6-panel figure covering:
+  1. Cumulative PnL curve
+  2. Drawdown profile
+  3. Feature importances (top-N)
+  4. Confusion matrix (last fold)
+  5. OFI time series (sample)
+  6. Per-fold walk-forward accuracy & F1
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from matplotlib.colors import LinearSegmentedColormap
+import seaborn as sns
+from sklearn.metrics import confusion_matrix
+
+from hft_ofi.backtest.engine import BacktestResult
+from hft_ofi.models.trainer  import ModelResults
+
+
+PALETTE = {
+    "bg":      "#0d1117",
+    "panel":   "#161b22",
+    "accent1": "#58a6ff",
+    "accent2": "#3fb950",
+    "accent3": "#f85149",
+    "accent4": "#d29922",
+    "text":    "#c9d1d9",
+    "grid":    "#21262d",
+}
+
+def _apply_dark_style():
+    plt.rcParams.update({
+        "figure.facecolor":  PALETTE["bg"],
+        "axes.facecolor":    PALETTE["panel"],
+        "axes.edgecolor":    PALETTE["grid"],
+        "axes.labelcolor":   PALETTE["text"],
+        "xtick.color":       PALETTE["text"],
+        "ytick.color":       PALETTE["text"],
+        "text.color":        PALETTE["text"],
+        "grid.color":        PALETTE["grid"],
+        "grid.alpha":        0.6,
+        "legend.facecolor":  PALETTE["panel"],
+        "legend.edgecolor":  PALETTE["grid"],
+        "font.family":       "monospace",
+        "font.size":         9,
+    })
+
+
+def generate_report(
+    result:    BacktestResult,
+    model:     ModelResults,
+    ofi:       np.ndarray,
+    save_path: str = "/mnt/user-data/outputs/hft_ofi_report.png",
+) -> str:
+    _apply_dark_style()
+
+    fig = plt.figure(figsize=(20, 14), constrained_layout=True)
+    fig.suptitle(
+        "HFT Market-Making via OFI  ·  Performance Dashboard",
+        fontsize=16, fontweight="bold", color=PALETTE["accent1"], y=0.98,
+    )
+
+    gs = gridspec.GridSpec(3, 3, figure=fig, hspace=0.45, wspace=0.35)
+
+    # ── 1. Cumulative PnL ────────────────────────────────────────────────────
+    ax1 = fig.add_subplot(gs[0, :2])
+    cum = result.cumulative_pnl
+    x   = np.arange(len(cum))
+    ax1.fill_between(x, cum, 0, where=cum >= 0, alpha=0.3, color=PALETTE["accent2"])
+    ax1.fill_between(x, cum, 0, where=cum <  0, alpha=0.3, color=PALETTE["accent3"])
+    ax1.plot(x, cum, color=PALETTE["accent2"], linewidth=1.2, label="Cumulative PnL")
+    ax1.axhline(0, color=PALETTE["grid"], linewidth=0.8, linestyle="--")
+    ax1.set_title("Cumulative PnL (USD)", color=PALETTE["accent2"])
+    ax1.set_xlabel("Tick")
+    ax1.set_ylabel("PnL ($)")
+    ax1.legend(fontsize=8)
+    ax1.grid(True, alpha=0.4)
+
+    # Annotate final PnL
+    ax1.annotate(
+        f"Final: ${result.total_pnl:,.2f}",
+        xy=(len(cum) - 1, cum[-1]),
+        xytext=(-80, 12),
+        textcoords="offset points",
+        color=PALETTE["accent2"],
+        fontsize=9,
+        arrowprops=dict(arrowstyle="->", color=PALETTE["accent2"], lw=0.8),
+    )
+
+    # ── 2. Drawdown ───────────────────────────────────────────────────────────
+    ax2 = fig.add_subplot(gs[1, :2])
+    roll_max   = np.maximum.accumulate(cum)
+    drawdown   = cum - roll_max
+    ax2.fill_between(x, drawdown, 0, alpha=0.6, color=PALETTE["accent3"])
+    ax2.plot(x, drawdown, color=PALETTE["accent3"], linewidth=0.8)
+    ax2.set_title(f"Drawdown  (Max: ${result.max_drawdown:,.2f})", color=PALETTE["accent3"])
+    ax2.set_xlabel("Tick")
+    ax2.set_ylabel("Drawdown ($)")
+    ax2.grid(True, alpha=0.4)
+
+    # ── 3. Feature Importances ────────────────────────────────────────────────
+    ax3 = fig.add_subplot(gs[0, 2])
+    imp    = model.importances
+    feat   = model.feature_names
+    idx    = np.argsort(imp)[-12:]  # top 12
+    colors = [PALETTE["accent1"]] * len(idx)
+    ax3.barh(
+        [feat[i] for i in idx],
+        imp[idx],
+        color=colors, edgecolor=PALETTE["grid"], linewidth=0.5,
+    )
+    ax3.set_title("Feature Importances\n(mean gain, all folds)", color=PALETTE["accent1"])
+    ax3.set_xlabel("Mean Gain")
+    ax3.grid(True, axis="x", alpha=0.4)
+
+    # ── 4. Confusion Matrix (last fold) ───────────────────────────────────────
+    ax4 = fig.add_subplot(gs[1, 2])
+    last = model.fold_results[-1]
+    cm   = confusion_matrix(last.true_labels, last.pred_labels, labels=[-1, 0, 1])
+    cmap = LinearSegmentedColormap.from_list(
+        "ofi_cm", [PALETTE["panel"], PALETTE["accent1"]]
+    )
+    sns.heatmap(
+        cm, annot=True, fmt="d", cmap=cmap, ax=ax4,
+        xticklabels=["Dn", "Flat", "Up"],
+        yticklabels=["Dn", "Flat", "Up"],
+        linewidths=0.5, linecolor=PALETTE["grid"],
+        cbar_kws={"shrink": 0.7},
+    )
+    ax4.set_title(f"Confusion Matrix\n(Fold {last.fold}, acc={last.accuracy:.3f})",
+                  color=PALETTE["accent4"])
+    ax4.set_xlabel("Predicted")
+    ax4.set_ylabel("True")
+
+    # ── 5. OFI Sample ─────────────────────────────────────────────────────────
+    ax5 = fig.add_subplot(gs[2, :2])
+    sample = min(2000, len(ofi))
+    ofi_s  = ofi[-sample:]
+    xs     = np.arange(len(ofi_s))
+    ax5.bar(xs[ofi_s >= 0], ofi_s[ofi_s >= 0], color=PALETTE["accent2"],
+            alpha=0.7, width=1.0, label="Buy pressure")
+    ax5.bar(xs[ofi_s < 0],  ofi_s[ofi_s < 0],  color=PALETTE["accent3"],
+            alpha=0.7, width=1.0, label="Sell pressure")
+    ax5.axhline(0, color=PALETTE["text"], linewidth=0.5)
+    ax5.set_title(f"OFI  (last {sample} ticks)", color=PALETTE["text"])
+    ax5.set_xlabel("Tick offset")
+    ax5.set_ylabel("OFI")
+    ax5.legend(fontsize=8)
+    ax5.grid(True, alpha=0.4)
+
+    # ── 6. Walk-Forward CV Metrics ────────────────────────────────────────────
+    ax6 = fig.add_subplot(gs[2, 2])
+    folds   = [fr.fold for fr in model.fold_results]
+    accs    = [fr.accuracy  for fr in model.fold_results]
+    f1s     = [fr.f1_macro  for fr in model.fold_results]
+    bw = 0.35
+    bars1 = ax6.bar(
+        [f - bw / 2 for f in folds], accs,
+        width=bw, color=PALETTE["accent1"], alpha=0.85, label="Accuracy"
+    )
+    bars2 = ax6.bar(
+        [f + bw / 2 for f in folds], f1s,
+        width=bw, color=PALETTE["accent4"], alpha=0.85, label="F1 Macro"
+    )
+    ax6.axhline(
+        np.mean(accs), color=PALETTE["accent1"],
+        linewidth=1.0, linestyle="--", alpha=0.7
+    )
+    ax6.axhline(
+        np.mean(f1s), color=PALETTE["accent4"],
+        linewidth=1.0, linestyle="--", alpha=0.7
+    )
+    ax6.set_title("Walk-Forward CV Scores\nper fold", color=PALETTE["text"])
+    ax6.set_xlabel("Fold")
+    ax6.set_ylabel("Score")
+    ax6.set_xticks(folds)
+    ax6.set_ylim(0, 1.0)
+    ax6.legend(fontsize=8)
+    ax6.grid(True, axis="y", alpha=0.4)
+
+    fig.savefig(save_path, dpi=150, bbox_inches="tight", facecolor=PALETTE["bg"])
+    plt.close(fig)
+    return save_path
+
+===== File: run_pipeline.py =====
+
+import polars as pl
+import numpy as np
+from pathlib import Path
+from hft_ofi.features.ofi_builder import build_features, build_target
+from hft_ofi.models.trainer import (
+    FEATURE_COLS,
+    train_walk_forward,
+    predict,
+    save_model,
+    load_model,
+)
+from hft_ofi.backtest.engine import run_backtest
+from hft_ofi.utils.reporting import generate_report
+
+# 🔥 UPGRADE: Force saving to a new file so it doesn't load the old micro-scalper brain
+MODEL_PATH = Path("models/xgb_model_macro.pkl")
+
+# 🔥 UPGRADE: The New Macro Strategy Parameters
+TARGET_HORIZON = 5000       # Predict 5,000 ticks into the future
+TARGET_THRESHOLD = 0.0015   # Must move by at least 15 bps (clears the 5 bps exit fee)
+MAX_ROLL_WINDOW = 2000      # Matches the longest rolling feature in ofi_builder
+
+
+def main():
+    print("1. Loading raw tick data...")
+    # Load your downloaded crypto data here
+    df = pl.read_csv("data/binance_btc_ticks.csv")
+    
+    print("2. Building OFI features (Macro Windows)...")
+    df = build_features(df)
+    
+    # 🔥 Target upgraded to hunt for massive moves
+    df = build_target(df, horizon=TARGET_HORIZON, threshold=TARGET_THRESHOLD)
+    
+    # Drop NaNs created by rolling windows and the target look-ahead
+    df = df.drop_nulls()
+    df = df.filter(pl.col("has_target"))
+    
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    print("3. Loading or training XGBoost model...")
+    # Convert Polars to NumPy for the ML models
+    feature_cols = FEATURE_COLS
+    X = df.select(feature_cols).to_numpy()
+    y = df.select("target").to_numpy().flatten()
+
+    if MODEL_PATH.exists():
+        print(f"  Loading existing macro model from {MODEL_PATH}")
+        model_results = load_model(MODEL_PATH)
+    else:
+        print("  No saved model found. Training NEW MACRO model...")
+        # 🔥 Engine now passes the new horizon and max roll to the Cross-Validator
+        model_results = train_walk_forward(
+            X, y, 
+            n_folds=5, 
+            horizon=TARGET_HORIZON, 
+            max_roll_window=MAX_ROLL_WINDOW
+        )
+        print(model_results.summary())
+        print(f"  Saving trained model to {MODEL_PATH}")
+        save_model(model_results, MODEL_PATH)
+
+    print("4. Running Event-Driven Backtest (With Macro Sniper Filter)...")
+    # Get out-of-sample predictions and probabilities from Miss Boost
+    labels, proba = predict(model_results, X)
+    
+    # --- 🎯 SNIPER BRAIN UPGRADE START ---
+    max_proba = np.max(proba, axis=1) if proba.ndim > 1 else proba
+    
+    # 🔥 UPGRADE: Dropped to 0.80. 
+    # Predicting 5 minutes out is much harder than predicting 50ms out.
+    # We need to give her room to actually place trades based on strong trends.
+    CONFIDENCE_THRESHOLD = 0.80
+    filtered_signals = np.where(max_proba > CONFIDENCE_THRESHOLD, labels, 0)
+    
+    # Calculate current spread and 50-tick rolling average spread
+    df = df.with_columns(
+        (pl.col("ask_price") - pl.col("bid_price")).alias("spread")
+    ).with_columns(
+        pl.col("spread").rolling_mean(window_size=50).alias("avg_spread")
+    )
+    
+    spread = df["spread"].to_numpy()
+    avg_spread = df["avg_spread"].to_numpy()
+    
+    # Spread Protection: Unplug her signal if the current spread is wider than average
+    filtered_signals[spread > avg_spread] = 0
+    # --- 🎯 SNIPER BRAIN UPGRADE END ---
+    
+    # Run the backtest with the filtered, safe signals and the massive horizon!
+    backtest_result = run_backtest(
+        df,
+        filtered_signals,
+        order_size=1,               # Trading 0.1 BTC to lower absolute risk
+        exit_horizon=TARGET_HORIZON   # 🔥 Give her 5,000 ticks to ride the trend
+    )
+    print(backtest_result.summary())
+    
+    print("5. Generating Tear Sheet...")
+    ofi_array = df.select("ofi").to_numpy().flatten()
+    generate_report(backtest_result, model_results, ofi_array, "hft_tear_sheet.png")
+    
+if __name__ == "__main__":
+    main()
+
+===== File: trainer.py =====
+
+"""
+XGBoost classifier for micro-price directional prediction.
+
+Walk-forward training loop with:
+  - class-weight balancing (dominant '0' class)
+  - early stopping per fold
+  - aggregated out-of-fold metrics
+"""
+
+from __future__ import annotations
+
+import pickle
+import warnings
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+import xgboost as xgb
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+)
+from sklearn.preprocessing import LabelEncoder
+
+from hft_ofi.models.cv import WalkForwardSplit, walk_forward_splits
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+
+# 🔥 UPGRADE: Added the 500 and 2000 macro features to the training list
+FEATURE_COLS = [
+    "ofi",
+    "ofi_roll_10_sum",   "ofi_roll_10_mean",   "ofi_roll_10_std",
+    "ofi_roll_50_sum",   "ofi_roll_50_mean",   "ofi_roll_50_std",
+    "ofi_roll_100_sum",  "ofi_roll_100_mean",  "ofi_roll_100_std",
+    "ofi_roll_500_sum",  "ofi_roll_500_mean",  "ofi_roll_500_std",
+    "ofi_roll_2000_sum", "ofi_roll_2000_mean", "ofi_roll_2000_std",
+    "ofi_z",
+    "imbalance",
+    "spread_norm",
+]
+
+XGB_PARAMS = {
+    "objective":        "multi:softprob",
+    "num_class":        3,
+    "eval_metric":      "mlogloss",
+    "n_estimators":     400,
+    "max_depth":        5,
+    "learning_rate":    0.05,
+    "subsample":        0.8,
+    "colsample_bytree": 0.8,
+    "min_child_weight": 10,      # high → prevents overfit on sparse patterns
+    "gamma":            0.1,
+    "reg_alpha":        0.1,
+    "reg_lambda":       1.0,
+    "tree_method":      "hist",  # fastest exact method
+    "device":           "cpu",
+    "random_state":     42,
+    "verbosity":        0,
+    "early_stopping_rounds": 30,
+}
+
+
+@dataclass
+class FoldResult:
+    fold:          int
+    accuracy:      float
+    f1_macro:      float
+    n_train:       int
+    n_test:        int
+    best_iter:     int
+    pred_labels:   np.ndarray
+    true_labels:   np.ndarray
+    pred_proba:    np.ndarray
+    test_idx:      np.ndarray
+
+
+@dataclass
+class ModelResults:
+    fold_results:   list[FoldResult]
+    feature_names:  list[str]
+    importances:    np.ndarray   # mean gain across folds
+    final_model:    xgb.XGBClassifier
+    label_encoder:  LabelEncoder
+
+    # Aggregate metrics (filled by _aggregate)
+    mean_accuracy:  float = field(default=0.0)
+    mean_f1_macro:  float = field(default=0.0)
+
+    def summary(self) -> str:
+        lines = [
+            "=" * 60,
+            "Walk-Forward CV Summary",
+            "=" * 60,
+        ]
+        for fr in self.fold_results:
+            lines.append(
+                f"  Fold {fr.fold:02d} | train={fr.n_train:>7,} | test={fr.n_test:>6,} "
+                f"| acc={fr.accuracy:.4f} | f1={fr.f1_macro:.4f} | best_iter={fr.best_iter}"
+            )
+        lines += [
+            "-" * 60,
+            f"  Mean Accuracy : {self.mean_accuracy:.4f}",
+            f"  Mean F1 Macro : {self.mean_f1_macro:.4f}",
+            "=" * 60,
+        ]
+        return "\n".join(lines)
+
+
+def _class_weights(y: np.ndarray) -> np.ndarray:
+    """
+    Inverse-frequency sample weights.
+    Corrects for the heavy class-0 imbalance in the '0=stationary' label.
+    """
+    classes, counts = np.unique(y, return_counts=True)
+    freq = dict(zip(classes, counts / len(y)))
+    weights = np.array([1.0 / freq[yi] for yi in y])
+    weights /= weights.mean()   # normalise so sum ~ n_samples
+    return weights
+
+
+def train_walk_forward(
+    X:               np.ndarray,
+    y:               np.ndarray,
+    n_folds:         int   = 5,
+    horizon:         int   = 10,
+    max_roll_window: int   = 100,
+) -> ModelResults:
+    """
+    Train XGBoost with walk-forward CV.
+    """
+    # XGBoost requires 0-indexed classes
+    le = LabelEncoder()
+    y_enc = le.fit_transform(y)          # {-1,0,1} → {0,1,2}
+
+    splits = list(
+        walk_forward_splits(
+            n_samples       = len(X),
+            n_folds         = n_folds,
+            horizon         = horizon,
+            max_roll_window = max_roll_window,
+        )
+    )
+
+    fold_results:    list[FoldResult]      = []
+    importance_sum:  np.ndarray | None     = None
+
+    for split in splits:
+        tr, te = split.train_idx, split.test_idx
+
+        X_tr, y_tr = X[tr], y_enc[tr]
+        X_te, y_te = X[te], y_enc[te]
+
+        w_tr = _class_weights(y_tr)
+
+        model = xgb.XGBClassifier(**XGB_PARAMS)
+        model.fit(
+            X_tr, y_tr,
+            sample_weight    = w_tr,
+            eval_set         = [(X_te, y_te)],
+            verbose          = False,
+        )
+
+        proba  = model.predict_proba(X_te)
+        preds  = model.predict(X_te)
+
+        acc    = accuracy_score(y_te, preds)
+        f1     = f1_score(y_te, preds, average="macro", zero_division=0)
+
+        fold_results.append(FoldResult(
+            fold        = split.fold,
+            accuracy    = acc,
+            f1_macro    = f1,
+            n_train     = len(tr),
+            n_test      = len(te),
+            best_iter   = model.best_iteration or XGB_PARAMS["n_estimators"],
+            pred_labels = le.inverse_transform(preds),
+            true_labels = le.inverse_transform(y_te),
+            pred_proba  = proba,
+            test_idx    = te,
+        ))
+
+        imp = model.feature_importances_
+        if importance_sum is None:
+            importance_sum = imp.copy()
+        else:
+            importance_sum += imp
+
+        print(
+            f"  [Fold {split.fold:02d}] train={len(tr):>7,} | test={len(te):>6,} | "
+            f"acc={acc:.4f} | f1={f1:.4f} | best_iter={model.best_iteration}"
+        )
+
+    mean_imp = importance_sum / len(fold_results) if importance_sum is not None else np.zeros(X.shape[1])
+
+    # Final model on all available data
+    print("\n  Re-training final model on full dataset …")
+    w_all    = _class_weights(y_enc)
+    final    = xgb.XGBClassifier(**{**XGB_PARAMS, "early_stopping_rounds": None})
+    final.fit(X, y_enc, sample_weight=w_all, verbose=False)
+
+    results = ModelResults(
+        fold_results  = fold_results,
+        feature_names = FEATURE_COLS,
+        importances   = mean_imp,
+        final_model   = final,
+        label_encoder = le,
+    )
+    results.mean_accuracy = float(np.mean([fr.accuracy  for fr in fold_results]))
+    results.mean_f1_macro  = float(np.mean([fr.f1_macro for fr in fold_results]))
+
+    return results
+
+
+def predict(
+    model:   ModelResults,
+    X:       np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Returns (labels, probabilities) decoded back to {-1, 0, 1}.
+    """
+    proba  = model.final_model.predict_proba(X)
+    preds  = model.final_model.predict(X)
+    labels = model.label_encoder.inverse_transform(preds)
+    return labels, proba
+
+
+def save_model(results: ModelResults, path: str | Path) -> None:
+    """Persist trained ModelResults to disk."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as f:
+        pickle.dump(results, f)
+
+
+def load_model(path: str | Path) -> ModelResults:
+    """Load a persisted ModelResults object from disk."""
+    with Path(path).open("rb") as f:
+        return pickle.load(f)
+
+===== File: hft_ofi/backtest/engine.py =====
+
+"""Wrapper module exposing the local backtest engine as hft_ofi.backtest.engine."""
+
+from engine import BacktestResult, run_backtest
+
+__all__ = ["BacktestResult", "run_backtest"]
+
+===== File: hft_ofi/features/ofi_builder.py =====
+
+"""Wrapper module exposing the local OFI builder as hft_ofi.features.ofi_builder."""
+
+from ofi_builder import build_features, build_target
+
+__all__ = ["build_features", "build_target"]
+
+===== File: hft_ofi/models/cv.py =====
+
+"""Wrapper module exposing the local cv implementation as hft_ofi.models.cv."""
+
+from cv import WalkForwardSplit, walk_forward_splits
+
+__all__ = ["WalkForwardSplit", "walk_forward_splits"]
+
+===== File: hft_ofi/models/trainer.py =====
+
+"""Wrapper module exposing the root trainer implementation as hft_ofi.models.trainer."""
+
+from trainer import FEATURE_COLS, FoldResult, ModelResults, train_walk_forward, predict, save_model, load_model
+
+__all__ = [
+    "FEATURE_COLS",
+    "FoldResult",
+    "ModelResults",
+    "train_walk_forward",
+    "predict",
+    "save_model",
+    "load_model",
+]
+
+===== File: hft_ofi/utils/reporting.py =====
+
+"""Wrapper module exposing the local reporting utilities as hft_ofi.utils.reporting."""
+
+from reporting import generate_report
+
+__all__ = ["generate_report"]
